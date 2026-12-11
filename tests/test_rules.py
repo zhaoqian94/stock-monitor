@@ -34,6 +34,18 @@ class RuleEngineTests(unittest.TestCase):
         result = scan_stock(barset, "VCP")
         self.assertEqual(result.status, "Insufficient data")
 
+    def test_daily_only_scan_returns_candidates_without_faking_intraday_confirmation(self):
+        barset = self.us["AAA"]
+        barset.intraday = barset.intraday.iloc[:0]
+
+        result = scan_stock(barset, "VCP")
+
+        self.assertNotEqual(result.status, "Insufficient data")
+        self.assertNotIn(result.status, ("Triggered", "Near trigger"))
+        trigger_rule = next(rule for rule in result.rules if rule.name == "15-minute trigger")
+        self.assertEqual(trigger_rule.result, "insufficient")
+        self.assertIn("Not loaded", trigger_rule.actual)
+
 
 if __name__ == "__main__":
     unittest.main()

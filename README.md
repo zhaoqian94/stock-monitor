@@ -1,6 +1,6 @@
-# Personal Stock Monitor
+# US Stock Monitor
 
-A Streamlit research screener for US and Bursa Malaysia symbols. It supports fictional demo data, configurable watchlists, Yahoo-compatible historical quotes, chart/rule breakdowns, and JSON scan snapshots. It does not place trades or connect to a brokerage.
+A Streamlit research screener for US-listed securities. The live scan discovers symbols from Nasdaq's public stock screener, evaluates daily price history in bounded batches, and offers status, entry-mode, market-cap, and average-volume filters. Selecting a result loads its intraday chart and trigger check. The app does not place trades or connect to a brokerage.
 
 ## Run locally on Windows
 
@@ -13,35 +13,40 @@ python -m pip install -r requirements.txt
 streamlit run app.py
 ```
 
-The app opens in your browser. Select a market and data source, edit the ticker list (commas, semicolons, or newlines), choose a strategy, then run or refresh the scan. Live responses are cached for up to 15 minutes; press **Refresh data** to request a refresh after that, or clear Streamlit's cache from its menu.
+Choose **All US-listed securities** and select **Run US scan** for the full listing. The **Maximum symbols** control can limit the scan to the largest reported market caps for a quicker run; listings without a reported cap are placed last. **Refresh universe + prices** bypasses the app's caches. For a smaller scan, choose **Custom ticker list** and enter symbols such as `AAPL, MSFT, BRK.B`. Fictional demo mode is available for testing the screening rules.
 
-Demo data is the default and is entirely fictional. Yahoo-compatible data needs no API key, but it is unofficial and may be delayed, incomplete, rate-limited, or unavailable. It is not a real-time feed. Verify quotes and trading decisions with a properly licensed market-data provider and your broker. Bursa symbols commonly use the `.KL` suffix.
+## Data sources and coverage
+
+- **Universe:** Nasdaq's public screener endpoint, paginated to retrieve its full listing. It returned 7,324 records in the implementation check; the count changes over time. The listing includes Nasdaq, NYSE, and NYSE American symbols and may include ETFs, ADRs, preferred shares, and other listed securities. OTC and unlisted securities are not included. It is not a curated common-stock-only index.
+- **History:** Yahoo-compatible daily price history, fetched in batches of 100 symbols with at most four concurrent requests and a short pause between batches. Missing or failed symbols are retained as insufficient-data results and reported in the app. A full scan can take several minutes and may be partially limited by Yahoo.
+- **Trigger detail:** Full-universe results are daily-only candidates; 15-minute bars are fetched when a result is opened. Trigger confirmations therefore are not calculated for every listing up front.
+- **Reliability:** Neither endpoint is an official licensed real-time feed, and neither guarantees complete coverage, availability, or stable access. No API key is required. The Yahoo-compatible endpoints can be delayed, rate-limited, or changed without notice. Verify quotes with a properly licensed provider and your broker before acting.
 
 ## Deploy to Streamlit Community Cloud
 
-1. Push this project to a GitHub repository. Keep the repository private unless you intentionally want the source public.
-2. Sign in to [Streamlit Community Cloud](https://share.streamlit.io/) with the GitHub account that can access the repository.
-3. Choose **Create app**, select the repository and branch, set the main file to `app.py`, and deploy.
-4. No secrets or API keys are required for demo or Yahoo-compatible mode. If you add a supported provider later, store its credentials in the app's Streamlit secrets and environment—not in source files.
+1. Push this project to GitHub and select it from [Streamlit Community Cloud](https://share.streamlit.io/).
+2. Set the main file to `app.py` and deploy.
 
-The Streamlit app uses the same `requirements.txt` as local setup. Community Cloud hosting/account availability and its current private-repository limits are controlled by Streamlit.
+No secrets or API keys are needed. Full-market scans can take several minutes on a hosted instance and are subject to the source limits above. Hosting/account availability and repository access are controlled by Streamlit.
 
 ## Daily JSON snapshots with GitHub Actions
 
-The optional `.github/workflows/daily-market-snapshots.yml` workflow runs on weekdays: Malaysia at 09:15 UTC (17:15 MYT) and US at 21:15 UTC (close-relative timing can shift with daylight saving time). It can also be started manually from the repository's **Actions** tab. Each run stores a JSON artifact for 30 days; no credentials are needed. GitHub may delay scheduled runs, and the snapshot is still subject to Yahoo-compatible data limitations.
+The optional workflow runs on weekdays at 21:15 UTC and can also be started manually from the repository's **Actions** tab. It downloads the full US listing and saves a JSON artifact for 30 days. GitHub may delay scheduled runs, and the snapshot has the same source limitations as the app.
 
-To run a snapshot locally:
+Run a full live snapshot locally:
 
 ```powershell
-python scan.py --live --market US --symbols AAPL,MSFT --output snapshots\us.json
-python scan.py --live --market Malaysia --symbols 1155.KL,1295.KL --output snapshots\malaysia.json
+python scan.py --live --output snapshots\us.json
 ```
 
-Omit `--live` to use fictional demo data. Without command-line options, `python scan.py` retains the original demo console scan.
+Run a smaller live scan:
+
+```powershell
+python scan.py --live --symbols AAPL,MSFT --output snapshots\us.json
+```
+
+Omit `--live` to use fictional demo data.
 
 ## Scope and limitations
 
-- The scanner evaluates VCP and Swing Pullback rules; its suggested levels and scores are research heuristics, not investment advice or recommendations.
-- The default live watchlists are examples. Edit them in the app for your own symbols.
-- The optional scheduled workflow saves downloadable artifacts; it does not send notifications or persist results to a database.
-- No Malaysia-specific licensed data provider is configured. Use a vendor that explicitly supports Bursa Malaysia if Yahoo-compatible coverage is insufficient.
+The scanner evaluates VCP and Swing Pullback rules. Scores, statuses, and suggested trade levels are research heuristics, not investment advice or recommendations. The live full-universe screen calculates relative-strength rank against symbols whose daily history was successfully returned; partial upstream failures can affect that rank.

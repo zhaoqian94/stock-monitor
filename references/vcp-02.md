@@ -25,7 +25,7 @@ Notes with timestamps:
 - 00:14:50 Alternative thresholds: Broaden max drawdown from high to <= 20% for more candidates, or tighten RS rating to >= 90 for fewer candidates.
 - 00:15:17 Cadence: Run the quantitative universe filter at least weekly; monitor the resulting watchlist daily for VCP setups.
 
-Unknowns / Items Requiring Explicit Threshold Decisions Before Coding:
-1. Currency & market calibration: HKD thresholds (2B market cap, $1.00 price floor, tens of millions daily turnover) must be explicitly mapped to USD (US watchlist) and MYR (Bursa Malaysia watchlist).
-2. RS Rating formula: Video uses proprietary MarketSmith RS (1-99 percentile rank). For a local Python screener without MarketSmith data, we must decide whether to compute a universe percentile rank (e.g., weighted 3/6/9/12-month return rank) or omit RS in Phase 1 demo mode.
-3. Peak reference window: Video specifies "within 15% of highest price" without stating whether the peak is a 52-week (252-trading-day) high or all-time high (PROPOSED: 252-trading-day rolling high).
+Implementation decisions for the US-only screener:
+1. Currency & market calibration: The app supports US listings only. It applies a USD 2 billion market-cap floor and a USD 1.00 price floor; it does not scan Bursa Malaysia.
+2. RS Rating: MarketSmith's proprietary rating is not available. The app ranks each symbol's 63-session price return by percentile among symbols with usable daily history in the current scan. Partial price-history failures can affect the percentile.
+3. Peak reference window: Use the highest close from the latest 252 sessions when available, otherwise the available daily history; require the latest close to be within 15% of that peak.

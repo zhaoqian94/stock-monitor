@@ -51,10 +51,10 @@ def rsi(series: pd.Series, window: int = 14) -> pd.Series:
 def scan_stock(barset, strategy: str, near_pct: float = 2.0) -> ScanResult:
     daily = barset.daily
     intra = barset.intraday
-    if daily is None or intra is None or len(daily) < 50 or len(intra) == 0:
+    if daily is None or len(daily) < 50:
         return ScanResult(barset.symbol, barset.name, barset.market, barset.currency, 0.0, 0.0,
                           "Insufficient data", "None", 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
-                          [RuleResult("Required bar history", "Missing", "Daily >=50 / intraday >=1", "insufficient")],
+                          [RuleResult("Required bar history", "Missing", "Daily >=50", "insufficient")],
                           barset.source, barset.timestamp)
 
     close = daily["close"].astype(float)
@@ -62,15 +62,18 @@ def scan_stock(barset, strategy: str, near_pct: float = 2.0) -> ScanResult:
     last = float(close.iloc[-1])
     prior = float(close.iloc[-2]) if len(close) > 1 else last
     change = (last / prior - 1) * 100 if prior else 0.0
-    intra_close = float(intra["close"].astype(float).iloc[-1])
+    has_intraday = intra is not None and not intra.empty
+    intra_close = (
+        float(intra["close"].astype(float).iloc[-1]) if has_intraday else last
+    )
 
     if strategy == "Swing Pullback":
-        return scan_swing(barset, close, volume, intra_close, change, near_pct)
-    return scan_vcp(barset, close, volume, intra_close, change, near_pct)
+        return scan_swing(barset, close, volume, intra_close, change, near_pct, has_intraday)
+    return scan_vcp(barset, close, volume, intra_close, change, near_pct, has_intraday)
 
 
 def scan_swing(barset, close: pd.Series, volume: pd.Series, intra_close: float,
-               change: float, near_pct: float) -> ScanResult:
+               change: float, near_pct: float, has_intraday: bool) -> ScanResult:
     s20 = sma(close, 20)
     s50 = sma(close, 50)
     rsis = rsi(close, 14)
@@ -82,8 +85,10 @@ def scan_swing(barset, close: pd.Series, volume: pd.Series, intra_close: float,
     rising = float(rsis.iloc[-1]) > float(rsis.iloc[-2])
     prior_day_high = float(close.iloc[-2])
     normal_volume = float(volume.tail(20).mean())
-    latest_volume = float(barset.intraday["volume"].astype(float).iloc[-1])
-    strong_volume = latest_volume >= 1.5 * normal_volume / 26
+    latest_volume = (
+        float(barset.intraday["volume"].astype(float).iloc[-1]) if has_intraday else 0.0
+    )
+    strong_volume = has_intraday and latest_volume >= 1.5 * normal_volume / 26
 
     rules = [
         RuleResult("20-day SMA above 50-day SMA", f"{s20.iloc[-1]:.2f} > {s50.iloc[-1]:.2f}", "20 SMA > 50 SMA",
@@ -92,10 +97,14 @@ def scan_swing(barset, close: pd.Series, volume: pd.Series, intra_close: float,
                    "pass" if pulling_back else "fail"),
         RuleResult("14-day RSI", f"{rsis.iloc[-1]:.1f}", "<=55 and rising",
                    "pass" if momentum and rising else "fail"),
-        RuleResult("Completed 15-minute breakout", f"{intra_close:.2f}", f"Above {prior_day_high:.2f}",
-                   "pass" if intra_close > prior_day_high else "fail"),
-        RuleResult("Breakout volume", f"{latest_volume:.0f}", f">=1.5x {normal_volume / 26:.0f}",
-                   "pass" if strong_volume else "fail"),
+        RuleResult("Completed 15-minute breakout",
+                   f"{intra_close:.2f}" if has_intraday else "Not loaded (daily-only scan)",
+                   f"Above {prior_day_high:.2f}",
+                   ("pass" if intra_close > prior_day_high else "fail") if has_intraday else "insufficient"),
+        RuleResult("Breakout volume",
+                   f"{latest_volume:.0f}" if has_intraday else "Not loaded (daily-only scan)",
+                   f">=1.5x {normal_volume / 26:.0f}",
+                   ("pass" if strong_volume else "fail") if has_intraday else "insufficient"),
     ]
     setup_pass = alignment and pulling_back and momentum and rising
     trigger_pass = setup_pass and intra_close > prior_day_high and strong_volume
@@ -120,7 +129,7 @@ def scan_swing(barset, close: pd.Series, volume: pd.Series, intra_close: float,
 
 
 def scan_vcp(barset, close: pd.Series, volume: pd.Series, intra_close: float,
-             change: float, near_pct: float) -> ScanResult:
+             change: float, near_pct: float, has_intraday: bool) -> ScanResult:
     s50 = sma(close, 50)
     s150 = sma(close, 150) if len(close) >= 150 else pd.Series(index=close.index, dtype=float)
     s200 = sma(close, 200) if len(close) >= 200 else pd.Series(index=close.index, dtype=float)
@@ -151,17 +160,28 @@ def scan_vcp(barset, close: pd.Series, volume: pd.Series, intra_close: float,
     peak = float(close.tail(252).max()) if len(close) >= 252 else float(close.max())
     proximity_pass = last >= peak * 0.85
     price_pass = last >= 1.0
-    market_cap_floor = 2_000_000_000 if barset.market == "US" else 2_000_000_000
+    market_cap_floor = 2_000_000_000
     market_pass = barset.market_cap is not None and barset.market_cap >= market_cap_floor
 
     pivot = float(third.max())
     chase_pct = (intra_close / pivot - 1) * 100
-    completed_volume = float(barset.intraday["volume"].astype(float).iloc[-1])
-    breakout_volume_pass = completed_volume >= 1.5 * (normal_volume / 26)
-    breakout = intra_close > pivot and chase_pct <= 2.0
+    completed_volume = (
+        float(barset.intraday["volume"].astype(float).iloc[-1]) if has_intraday else 0.0
+    )
+    breakout_volume_pass = has_intraday and completed_volume >= 1.5 * (normal_volume / 26)
+    breakout = has_intraday and intra_close > pivot and chase_pct <= 2.0
     retest_zone = pivot * 0.985
-    retest = abs(intra_close - pivot) / pivot <= 0.015 and completed_volume < normal_volume / 26
-    shakeout = len(barset.intraday) >= 2 and float(barset.intraday["low"].iloc[-2]) < pivot * 0.985 and intra_close > pivot * 0.985
+    retest = (
+        has_intraday
+        and abs(intra_close - pivot) / pivot <= 0.015
+        and completed_volume < normal_volume / 26
+    )
+    shakeout = (
+        has_intraday
+        and len(barset.intraday) >= 2
+        and float(barset.intraday["low"].iloc[-2]) < pivot * 0.985
+        and intra_close > pivot * 0.985
+    )
 
     edge_score = sum([
         trend,
@@ -178,7 +198,13 @@ def scan_vcp(barset, close: pd.Series, volume: pd.Series, intra_close: float,
     )
 
     distance = (pivot - intra_close) / pivot * 100
-    near = setup_pass and edge_score >= 3 and 0 < distance <= near_pct and (completed_volume >= normal_volume / 26 if breakout else True)
+    near = (
+        has_intraday
+        and setup_pass
+        and edge_score >= 3
+        and 0 < distance <= near_pct
+        and (completed_volume >= normal_volume / 26 if breakout else True)
+    )
     if trigger_pass:
         status = "Triggered"
     elif near:
@@ -203,7 +229,7 @@ def scan_vcp(barset, close: pd.Series, volume: pd.Series, intra_close: float,
         RuleResult("Proximity to 252-session high", f"{(1-last/peak)*100:.2f}% below", "<=15%",
                    "pass" if proximity_pass else "fail"),
         RuleResult("Market cap floor", "Unavailable" if barset.market_cap is None else f"{barset.market_cap:.0f}",
-                   "US: >=2B USD / MYR: >=2B MYR",
+                   "US: >=2B USD",
                    "pass" if market_pass else ("insufficient" if barset.market_cap is None else "fail")),
         RuleResult("Stage 2 / trend alignment", "Aligned" if trend else "Not aligned",
                    "Above 50/150/200; 50>150>200; 200 rising",
@@ -214,10 +240,14 @@ def scan_vcp(barset, close: pd.Series, volume: pd.Series, intra_close: float,
         RuleResult("Consolidation volume dry-up", f"{right_volume:.0f} vs {normal_volume:.0f}",
                    "Right 20-day avg <=80% of 50-day avg",
                    "pass" if dry_up else "fail"),
-        RuleResult("15-minute trigger", f"{intra_close:.2f}", f"Pivot {pivot:.2f}; chase <=2%",
-                   "pass" if breakout or retest or shakeout else "fail"),
-        RuleResult("Trigger volume", f"{completed_volume:.0f}", f">=1.5x baseline {normal_volume/26:.0f}",
-                   "pass" if breakout_volume_pass or retest else "fail"),
+        RuleResult("15-minute trigger",
+                   f"{intra_close:.2f}" if has_intraday else "Not loaded (daily-only scan)",
+                   f"Pivot {pivot:.2f}; chase <=2%",
+                   ("pass" if breakout or retest or shakeout else "fail") if has_intraday else "insufficient"),
+        RuleResult("Trigger volume",
+                   f"{completed_volume:.0f}" if has_intraday else "Not loaded (daily-only scan)",
+                   f">=1.5x baseline {normal_volume/26:.0f}",
+                   ("pass" if breakout_volume_pass or retest else "fail") if has_intraday else "insufficient"),
         RuleResult("META edge score", f"{edge_score}/5", ">=3",
                    "pass" if edge_score >= 3 else "fail"),
     ]

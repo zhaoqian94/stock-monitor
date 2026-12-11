@@ -1,9 +1,8 @@
-name: Daily market snapshots
+name: Daily US stock snapshot
 
 on:
   workflow_dispatch:
   schedule:
-    - cron: "15 9 * * 1-5"
     - cron: "15 21 * * 1-5"
 
 permissions:
@@ -20,12 +19,8 @@ jobs:
           cache: pip
       - name: Install dependencies
         run: python -m pip install -r requirements.txt
-      - name: Scan Malaysia after market close
-        if: ${{ github.event_name == 'workflow_dispatch' || github.event.schedule == '15 9 * * 1-5' }}
-        run: python scan.py --live --market Malaysia --output snapshots/malaysia.json
       - name: Scan US after market close
-        if: ${{ github.event_name == 'workflow_dispatch' || github.event.schedule == '15 21 * * 1-5' }}
-        run: python scan.py --live --market US --output snapshots/us.json
+        run: python scan.py --live --output snapshots/us.json
       - name: Save scan snapshots
         uses: actions/upload-artifact@v7
         with:

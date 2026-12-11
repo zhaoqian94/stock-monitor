@@ -1,8 +1,11 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import datetime
+import json
 import re
+import time
 from typing import Dict
+from urllib.request import Request, urlopen
 
 import numpy as np
 import pandas as pd
@@ -28,6 +31,105 @@ class DataSource(ABC):
     @abstractmethod
     def fetch(self, watchlist: list[str], market: str) -> Dict[str, MarketBarSet]:
         pass
+
+
+class NasdaqUniverseSource:
+    """Fetch the paginated, public Nasdaq screener listing for US-traded securities."""
+
+    URL = "https://api.nasdaq.com/api/screener/stocks"
+    PAGE_SIZE = 5000
+
+    def fetch(self) -> list[dict]:
+        headers = {
+            "User-Agent": "Mozilla/5.0 (compatible; StockMonitor/1.0)",
+            "Accept": "application/json, text/plain, */*",
+            "Origin": "https://www.nasdaq.com",
+            "Referer": "https://www.nasdaq.com/",
+        }
+        rows = []
+        total_records = None
+        offset = 0
+        while total_records is None or offset < total_records:
+            url = (
+                f"{self.URL}?tableonly=true&limit={self.PAGE_SIZE}"
+                f"&offset={offset}"
+            )
+            request = Request(url, headers=headers)
+            try:
+                with urlopen(request, timeout=20) as response:
+                    payload = json.load(response)
+            except Exception as exc:
+                raise RuntimeError(f"Could not load the US listing from Nasdaq: {exc}") from exc
+
+            data = payload.get("data") or {}
+            table = data.get("table") or {}
+            page = table.get("rows") or []
+            try:
+                total_records = int(data.get("totalrecords", 0))
+            except (TypeError, ValueError) as exc:
+                raise RuntimeError("Nasdaq returned an invalid total listing count.") from exc
+            if not page and offset < total_records:
+                raise RuntimeError(
+                    f"Nasdaq returned an empty page at offset {offset} of {total_records}."
+                )
+
+            for row in page:
+                symbol = str(row.get("symbol") or "").strip().upper()
+                if not symbol or not re.fullmatch(r"[A-Z0-9^][A-Z0-9.^=/\-]{0,19}", symbol):
+                    continue
+                raw_cap = str(row.get("marketCap") or "")
+                digits = re.sub(r"[^0-9.]", "", raw_cap)
+                try:
+                    market_cap = float(digits) if digits else None
+                except ValueError:
+                    market_cap = None
+                rows.append({
+                    "symbol": symbol,
+                    "name": str(row.get("name") or symbol),
+                    "market_cap": market_cap,
+                })
+            offset += len(page)
+
+        # The screener can contain repeated symbols; keep the first listing record.
+        unique = {}
+        for row in rows:
+            unique.setdefault(row["symbol"], row)
+        if not unique:
+            raise RuntimeError("Nasdaq returned no valid US listing symbols.")
+        return list(unique.values())
+
+
+def rank_relative_strength(barsets: Dict[str, MarketBarSet]) -> None:
+    """Set each barset's 63-session return percentile across the supplied universe."""
+    returns = {}
+    for symbol, barset in barsets.items():
+        if len(barset.daily) >= 63:
+            closes = barset.daily["close"].astype(float)
+            if closes.iloc[-63] > 0:
+                returns[symbol] = (closes.iloc[-1] / closes.iloc[-63] - 1) * 100
+    if returns:
+        ranks = pd.Series(returns).rank(pct=True) * 100
+        for symbol, rank in ranks.items():
+            barsets[symbol].rs_rank = float(rank)
+
+
+def preserve_universe_metrics(
+    detail_barset: MarketBarSet,
+    universe_barset: MarketBarSet,
+) -> MarketBarSet:
+    detail_barset.rs_rank = universe_barset.rs_rank
+    detail_barset.market_cap = universe_barset.market_cap
+    return detail_barset
+
+
+def sort_listings_by_market_cap(listings: list[dict]) -> list[dict]:
+    return sorted(
+        listings,
+        key=lambda row: (
+            row.get("market_cap") is None,
+            -(row.get("market_cap") or 0),
+        ),
+    )
 
 
 def parse_watchlist(raw_symbols: str) -> list[str]:
@@ -155,22 +257,23 @@ def _apply_vcp_shape(daily: pd.DataFrame) -> pd.DataFrame:
 
 class DemoDataSource(DataSource):
     def fetch(self, watchlist: list[str], market: str) -> Dict[str, MarketBarSet]:
-        currency = "USD" if market == "US" else "MYR"
+        if market != "US":
+            raise ValueError("Demo data is available for the US market only.")
+        currency = "USD"
         drift = [0.008, 0.006, 0.004, 0.003, -0.002, 0.005]
         result = {}
         for symbol in watchlist:
-            scenario = symbol
             if symbol == watchlist[0]:
-                daily = _bars(48.0 if currency == "USD" else 2.5, 180, drift)
+                daily = _bars(48.0, 180, drift)
                 daily = _apply_vcp_shape(daily)
                 pivot = daily["close"].tail(30).max()
                 trigger_close = pivot * 1.008
                 closes = [pivot * 0.995 + i * pivot * 0.0004 for i in range(15)]
                 closes[-1] = trigger_close
                 intraday = _intraday(pivot * 0.99, closes, 1.8)
-                rs, cap = 88.0, 5e9 if currency == "USD" else 5e9
+                rs, cap = 88.0, 5e9
             elif symbol == watchlist[1]:
-                daily = _bars(62.0 if currency == "USD" else 3.2, 180, drift)
+                daily = _bars(62.0, 180, drift)
                 daily = _apply_vcp_shape(daily)
                 pivot = daily["close"].tail(25).max()
                 closes = [pivot * (0.995 - i * 0.0002) for i in range(15)]
@@ -178,7 +281,7 @@ class DemoDataSource(DataSource):
                 intraday = _intraday(pivot * 0.99, closes, 0.5)
                 rs, cap = 84.0, 4e9
             elif symbol == watchlist[2]:
-                daily = _bars(75.0 if currency == "USD" else 4.1, 180, drift)
+                daily = _bars(75.0, 180, drift)
                 daily = _apply_vcp_shape(daily)
                 pivot = daily["close"].tail(20).max()
                 closes = [pivot * (0.995 + i * 0.0018) for i in range(15)]
@@ -186,20 +289,20 @@ class DemoDataSource(DataSource):
                 intraday = _intraday(pivot, closes, 1.7)
                 rs, cap = 82.0, 3.5e9
             elif symbol == watchlist[3]:
-                daily = _bars(35.0 if currency == "USD" else 1.8, 180, drift)
+                daily = _bars(35.0, 180, drift)
                 daily = _apply_vcp_shape(daily)
                 pivot = daily["close"].tail(25).max()
                 closes = [pivot * 1.1 - i * pivot * 0.003 for i in range(15)]
                 intraday = _intraday(pivot, closes, 1.2)
                 rs, cap = 86.0, 6e9
             elif symbol == watchlist[4]:
-                daily = _bars(44.0 if currency == "USD" else 2.2, 180, [0.002, -0.001, 0.001, -0.002])
+                daily = _bars(44.0, 180, [0.002, -0.001, 0.001, -0.002])
                 daily = _apply_vcp_shape(daily)
                 closes = list(daily["close"].tail(15).values)
                 intraday = _intraday(float(daily["close"].iloc[-1]), closes, 0.8)
                 rs, cap = 72.0, 900_000_000
             else:
-                daily = _bars(22.0 if currency == "USD" else 1.1, 180, drift)
+                daily = _bars(22.0, 180, drift)
                 daily = _apply_vcp_shape(daily)
                 closes = list(daily["close"].tail(15).values)
                 intraday = _intraday(float(daily["close"].iloc[-1]), closes, 0.7)
@@ -213,14 +316,8 @@ class DemoDataSource(DataSource):
                     "DDD": "Fictional Delta",
                     "EEE": "Fictional Echo",
                     "FFF": "Fictional Foxtrot",
-                    "BERI.KL": "Beri Holdings (Demo)",
-                    "MAYA.KL": "Maya Tech (Demo)",
-                    "NADI.KL": "Nadi Energy (Demo)",
-                    "PULAI.KL": "Pulai Industrial (Demo)",
-                    "SAGA.KL": "Saga Consumer (Demo)",
-                    "UTAMA.KL": "Utama Finance (Demo)",
                 }.get(symbol, f"Fictional {symbol}"),
-                market=market,
+                market="US",
                 currency=currency,
                 daily=daily,
                 intraday=intraday,
@@ -234,15 +331,110 @@ class DemoDataSource(DataSource):
 
 
 class YahooDataSource(DataSource):
+    @staticmethod
+    def _empty_daily() -> pd.DataFrame:
+        return pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
+
+    def fetch_daily_batch(self, listings: list[dict]) -> Dict[str, MarketBarSet]:
+        """Fetch daily history for one bounded batch; intraday detail is intentionally deferred."""
+        import yfinance as yf
+
+        if not listings:
+            return {}
+
+        symbols = [str(row["symbol"]) for row in listings]
+        yahoo_symbols = {
+            symbol: symbol.replace(".", "-").replace("/", "-") for symbol in symbols
+        }
+        try:
+            downloaded = yf.download(
+                tickers=list(yahoo_symbols.values()),
+                period="1y",
+                interval="1d",
+                auto_adjust=False,
+                progress=False,
+                threads=4,
+                group_by="ticker",
+                timeout=20,
+            )
+        except Exception as exc:
+            downloaded = None
+            batch_error = f"{type(exc).__name__}: {exc}"
+        else:
+            batch_error = "no daily bars returned"
+
+        result = {}
+        for row in listings:
+            symbol = str(row["symbol"])
+            yahoo_symbol = yahoo_symbols[symbol]
+            daily = self._empty_daily()
+            row_error = batch_error
+            if isinstance(downloaded, pd.DataFrame) and not downloaded.empty:
+                try:
+                    if isinstance(downloaded.columns, pd.MultiIndex):
+                        if yahoo_symbol in downloaded.columns.get_level_values(0):
+                            daily = downloaded[yahoo_symbol].copy()
+                        elif yahoo_symbol in downloaded.columns.get_level_values(1):
+                            daily = downloaded.xs(yahoo_symbol, axis=1, level=1).copy()
+                    elif len(listings) == 1:
+                        daily = downloaded.copy()
+                    daily = daily.rename(
+                        columns=lambda column: str(column).lower().replace(" ", "_")
+                    )
+                    daily = daily.loc[:, ~daily.columns.duplicated()]
+                    if "close" in daily.columns:
+                        daily = daily.dropna(subset=["close"])
+                    else:
+                        daily = self._empty_daily()
+                    missing_fields = (
+                        {"open", "high", "low", "close", "volume"} - set(daily.columns)
+                    )
+                    if missing_fields:
+                        row_error = "daily history missing fields: " + ", ".join(sorted(missing_fields))
+                        daily = self._empty_daily()
+                except (KeyError, TypeError, ValueError) as exc:
+                    daily = self._empty_daily()
+                    row_error = f"could not parse daily batch: {exc}"
+
+            if daily.empty:
+                quality = f"unavailable: {row_error}"
+                timestamp = None
+            else:
+                daily = _completed_daily_bars(daily, "America/New_York", (16, 0))
+                if daily.empty:
+                    quality = "unavailable: no completed daily bars returned"
+                    timestamp = None
+                else:
+                    quality = "live daily-only; intraday loaded on demand"
+                    timestamp = _latest_bar_timestamp(daily, timezone="America/New_York")
+
+            result[symbol] = MarketBarSet(
+                symbol=symbol,
+                name=str(row.get("name") or symbol),
+                market="US",
+                currency="USD",
+                daily=daily,
+                intraday=self._empty_daily(),
+                timestamp=timestamp,
+                source="Yahoo-compatible daily batch",
+                quality=quality,
+                market_cap=row.get("market_cap"),
+            )
+        time.sleep(0.2)
+        return result
+
     def fetch(self, watchlist: list[str], market: str) -> Dict[str, MarketBarSet]:
         import yfinance as yf
 
+        if market != "US":
+            raise ValueError("Yahoo-compatible data is configured for the US market only.")
         result = {}
-        currency = "USD" if market == "US" else "MYR"
-        timezone = "America/New_York" if market == "US" else "Asia/Kuala_Lumpur"
+        currency = "USD"
+        timezone = "America/New_York"
         for symbol in watchlist:
             try:
-                ticker = yf.Ticker(symbol)
+                yahoo_symbol = symbol.replace(".", "-").replace("/", "-")
+                ticker = yf.Ticker(yahoo_symbol)
                 daily = ticker.history(period="1y", interval="1d", auto_adjust=False)
                 intraday = ticker.history(period="5d", interval="15m", auto_adjust=False)
                 if daily.empty:
@@ -252,7 +444,7 @@ class YahooDataSource(DataSource):
                 daily = _completed_daily_bars(
                     daily,
                     timezone,
-                    (16, 0) if market == "US" else (17, 0),
+                    (16, 0),
                 )
                 intraday = _completed_intraday_bars(intraday, timezone)
                 if daily.empty:
@@ -290,13 +482,5 @@ class YahooDataSource(DataSource):
                     source="Yahoo-compatible live refresh",
                     quality=f"unavailable: {exc}",
                 )
-        returns = {}
-        for symbol, barset in result.items():
-            if not barset.daily.empty and len(barset.daily) >= 63:
-                closes = barset.daily["close"].astype(float)
-                returns[symbol] = (closes.iloc[-1] / closes.iloc[-63] - 1) * 100
-        if returns:
-            ranks = pd.Series(returns).rank(pct=True) * 100
-            for symbol, rank in ranks.items():
-                result[symbol].rs_rank = float(rank)
+        rank_relative_strength(result)
         return result

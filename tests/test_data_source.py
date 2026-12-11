@@ -1,23 +1,32 @@
+import json
 import sys
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlparse
 
 import pandas as pd
 
 from data_source import (
     _completed_daily_bars,
     _completed_intraday_bars,
+    DemoDataSource,
+    NasdaqUniverseSource,
     YahooDataSource,
     parse_watchlist,
+    preserve_universe_metrics,
+    rank_relative_strength,
+    sort_listings_by_market_cap,
 )
+from rules import scan_stock
 
 
 class WatchlistTests(unittest.TestCase):
     def test_parses_multiple_delimiters_and_deduplicates_case_insensitively(self):
         self.assertEqual(
-            parse_watchlist("aapl, MSFT\n1155.kl; aapl"),
-            ["AAPL", "MSFT", "1155.KL"],
+            parse_watchlist("aapl, MSFT\nbrk.b; aapl"),
+            ["AAPL", "MSFT", "BRK.B"],
         )
 
     def test_rejects_invalid_ticker(self):
@@ -110,6 +119,155 @@ class WatchlistTests(unittest.TestCase):
         self.assertTrue(barset.quality.startswith("unavailable:"))
         self.assertIn("price history endpoint unauthorized", barset.quality)
         self.assertTrue(barset.daily.empty)
+
+    def test_detail_fetch_normalizes_class_share_symbols(self):
+        requested = []
+
+        def fake_ticker(symbol):
+            requested.append(symbol)
+
+            class FailedTicker:
+                def history(self, period, interval, auto_adjust):
+                    raise RuntimeError("history unavailable")
+
+            return FailedTicker()
+
+        fake_yfinance = SimpleNamespace(Ticker=fake_ticker)
+        with patch.dict(sys.modules, {"yfinance": fake_yfinance}):
+            YahooDataSource().fetch(["BRK/B"], "US")
+
+        self.assertEqual(requested, ["BRK-B"])
+
+
+class BroadUniverseTests(unittest.TestCase):
+    def test_nasdaq_universe_paginates_and_parses_caps(self):
+        pages = [
+            {
+                "data": {
+                    "totalrecords": 4,
+                    "table": {
+                        "rows": [
+                            {"symbol": "AAPL", "name": "Apple Inc.", "marketCap": "1,234"},
+                            {"symbol": "MSFT", "name": "Microsoft Corp.", "marketCap": "$5,678"},
+                        ]
+                    },
+                }
+            },
+            {
+                "data": {
+                    "totalrecords": 4,
+                    "table": {
+                        "rows": [
+                            {"symbol": "NVDA", "name": "NVIDIA Corp.", "marketCap": "N/A"},
+                            {"symbol": "BRK/B", "name": "Berkshire Hathaway", "marketCap": "2,000"},
+                        ]
+                    },
+                }
+            },
+        ]
+        requests = []
+
+        class FakeResponse:
+            def __init__(self, payload):
+                self.payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return json.dumps(self.payload).encode()
+
+        def fake_urlopen(request, timeout):
+            requests.append(request)
+            return FakeResponse(pages[len(requests) - 1])
+
+        source = NasdaqUniverseSource()
+        source.PAGE_SIZE = 2
+        with patch("data_source.urlopen", side_effect=fake_urlopen):
+            listings = source.fetch()
+
+        self.assertEqual(
+            [row["symbol"] for row in listings], ["AAPL", "MSFT", "NVDA", "BRK/B"]
+        )
+        self.assertEqual(listings[0]["market_cap"], 1234.0)
+        self.assertEqual(listings[1]["market_cap"], 5678.0)
+        self.assertIsNone(listings[2]["market_cap"])
+        self.assertEqual(
+            [parse_qs(urlparse(request.full_url).query)["offset"][0] for request in requests],
+            ["0", "2"],
+        )
+
+    def test_yahoo_daily_batch_uses_bounded_multi_symbol_download(self):
+        dates = pd.bdate_range(end="2026-11-30", periods=70)
+        columns = {}
+        for symbol, closes in {
+            "AAPL": [100.0 + index for index in range(len(dates))],
+            "BRK-B": [100.0 - index / 2 for index in range(len(dates))],
+        }.items():
+            columns[(symbol, "Open")] = closes
+            columns[(symbol, "High")] = [value + 1 for value in closes]
+            columns[(symbol, "Low")] = [value - 1 for value in closes]
+            columns[(symbol, "Close")] = closes
+            columns[(symbol, "Adj Close")] = closes
+            columns[(symbol, "Volume")] = [100_000] * len(dates)
+        history = pd.DataFrame(columns, index=dates)
+        history.columns = pd.MultiIndex.from_tuples(history.columns)
+
+        def fake_download(**kwargs):
+            self.assertEqual(kwargs["threads"], 4)
+            self.assertEqual(kwargs["tickers"], ["AAPL", "BRK-B"])
+            self.assertEqual(kwargs["interval"], "1d")
+            return history
+
+        fake_yfinance = SimpleNamespace(download=fake_download)
+        listings = [
+            {"symbol": "AAPL", "name": "Apple", "market_cap": 1_000_000_000},
+            {"symbol": "BRK/B", "name": "Berkshire", "market_cap": 2_000_000_000},
+        ]
+        with patch.dict(sys.modules, {"yfinance": fake_yfinance}):
+            barsets = YahooDataSource().fetch_daily_batch(listings)
+
+        self.assertEqual(set(barsets), {"AAPL", "BRK/B"})
+        self.assertEqual(barsets["BRK/B"].market_cap, 2_000_000_000)
+        self.assertTrue(barsets["AAPL"].intraday.empty)
+        self.assertIn("daily-only", barsets["AAPL"].quality)
+        rank_relative_strength(barsets)
+        self.assertGreater(barsets["AAPL"].rs_rank, barsets["BRK/B"].rs_rank)
+
+    def test_listing_limit_order_is_market_cap_descending_with_unknowns_last(self):
+        listings = [
+            {"symbol": "SMALL", "market_cap": 10.0},
+            {"symbol": "UNKNOWN", "market_cap": None},
+            {"symbol": "LARGE", "market_cap": 100.0},
+        ]
+
+        ordered = sort_listings_by_market_cap(listings)
+
+        self.assertEqual([row["symbol"] for row in ordered], ["LARGE", "SMALL", "UNKNOWN"])
+        self.assertEqual([row["symbol"] for row in listings], ["SMALL", "UNKNOWN", "LARGE"])
+
+    def test_detail_metrics_preserve_universe_derived_vcp_qualification(self):
+        universe_barset = DemoDataSource().fetch(["AAA"], "US")["AAA"]
+        detail_barset = replace(
+            universe_barset,
+            rs_rank=100.0,
+            market_cap=100_000_000,
+        )
+        before = scan_stock(universe_barset, "VCP")
+
+        preserve_universe_metrics(detail_barset, universe_barset)
+        after = scan_stock(detail_barset, "VCP")
+        rs_rule = next(rule for rule in after.rules if rule.name == "Universe RS rank")
+        cap_rule = next(rule for rule in after.rules if rule.name == "Market cap floor")
+
+        self.assertEqual(after.status, before.status)
+        self.assertEqual(detail_barset.rs_rank, universe_barset.rs_rank)
+        self.assertEqual(detail_barset.market_cap, universe_barset.market_cap)
+        self.assertEqual(rs_rule.result, "pass")
+        self.assertEqual(cap_rule.result, "pass")
 
 
 if __name__ == "__main__":
