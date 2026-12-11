@@ -235,7 +235,7 @@ with st.container():
     with c3:
         entry_mode = st.selectbox("Entry mode", ["All", "Breakout", "Low-Volume Retest", "Shakeout"])
     with c4:
-        data_source_name = st.selectbox("Data source", ["DEMO DATA", "Yahoo-compatible live"])
+        data_source_name = st.selectbox("Data source", ["DEMO DATA", "Yahoo-compatible live"], index=1)
     with c5:
         run_scan = st.button(
             "Run scan" if data_source_name == "DEMO DATA" else "Refresh data",
