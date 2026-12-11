@@ -1,0 +1,295 @@
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from datetime import datetime
+import re
+from typing import Dict
+
+import numpy as np
+import pandas as pd
+
+
+@dataclass
+class MarketBarSet:
+    symbol: str
+    name: str
+    market: str
+    currency: str
+    daily: pd.DataFrame
+    intraday: pd.DataFrame
+    timestamp: datetime | None
+    source: str
+    quality: str
+    rs_rank: float | None = None
+    market_cap: float | None = None
+
+
+class DataSource(ABC):
+    @abstractmethod
+    def fetch(self, watchlist: list[str], market: str) -> Dict[str, MarketBarSet]:
+        pass
+
+
+def parse_watchlist(raw_symbols: str) -> list[str]:
+    """Parse comma- or newline-separated symbols, preserving order and removing duplicates."""
+    symbols = []
+    seen = set()
+    for candidate in re.split(r"[\s,;]+", raw_symbols.strip()):
+        symbol = candidate.strip().upper()
+        if not symbol:
+            continue
+        if not re.fullmatch(r"[A-Z0-9^][A-Z0-9.^=-]{0,19}", symbol):
+            raise ValueError(f"Invalid ticker symbol: {candidate}")
+        if symbol not in seen:
+            symbols.append(symbol)
+            seen.add(symbol)
+    if not symbols:
+        raise ValueError("Enter at least one ticker symbol.")
+    return symbols
+
+
+def _latest_bar_timestamp(*frames: pd.DataFrame, timezone: str) -> datetime | None:
+    timestamps = []
+    for frame in frames:
+        if frame.empty:
+            continue
+        timestamp = pd.Timestamp(frame.index[-1])
+        timestamp = timestamp.tz_localize(timezone) if timestamp.tzinfo is None else timestamp.tz_convert(timezone)
+        timestamps.append(timestamp)
+    return max(timestamps).to_pydatetime() if timestamps else None
+
+
+def _exchange_time_frame(frame: pd.DataFrame, timezone: str) -> pd.DataFrame:
+    localized = frame.copy()
+    index = pd.DatetimeIndex(localized.index)
+    localized.index = index.tz_localize(timezone) if index.tz is None else index.tz_convert(timezone)
+    return localized
+
+
+def _completed_intraday_bars(
+    frame: pd.DataFrame,
+    timezone: str,
+    now: pd.Timestamp | None = None,
+) -> pd.DataFrame:
+    if frame.empty:
+        return frame
+    localized = _exchange_time_frame(frame, timezone)
+    current_time = pd.Timestamp.now(tz=timezone) if now is None else pd.Timestamp(now)
+    current_time = (
+        current_time.tz_localize(timezone)
+        if current_time.tzinfo is None
+        else current_time.tz_convert(timezone)
+    )
+    return localized.loc[localized.index + pd.Timedelta(minutes=15) <= current_time]
+
+
+def _completed_daily_bars(
+    frame: pd.DataFrame,
+    timezone: str,
+    market_close: tuple[int, int],
+    now: pd.Timestamp | None = None,
+) -> pd.DataFrame:
+    if frame.empty:
+        return frame
+    localized = _exchange_time_frame(frame, timezone)
+    current_time = pd.Timestamp.now(tz=timezone) if now is None else pd.Timestamp(now)
+    current_time = (
+        current_time.tz_localize(timezone)
+        if current_time.tzinfo is None
+        else current_time.tz_convert(timezone)
+    )
+    latest_date = localized.index[-1].date()
+    if latest_date == current_time.date() and (current_time.hour, current_time.minute) < market_close:
+        return localized.iloc[:-1]
+    return localized
+
+
+def _bars(start: float, count: int, drifts: list[float]) -> pd.DataFrame:
+    rng = np.random.default_rng(42)
+    closes = [start]
+    for i in range(1, count):
+        drift = drifts[i % len(drifts)]
+        closes.append(closes[-1] * (1 + drift + rng.normal(0, 0.004)))
+    opens = [closes[i] * (1 + rng.normal(0, 0.003)) for i in range(count)]
+    highs = [max(o, c) * (1 + abs(rng.normal(0, 0.006))) for o, c in zip(opens, closes)]
+    lows = [min(o, c) * (1 - abs(rng.normal(0, 0.006))) for o, c in zip(opens, closes)]
+    volume = rng.integers(800_000, 1_500_000, size=count)
+    now = pd.Timestamp.now().normalize()
+    index = pd.bdate_range(end=now, periods=count)
+    return pd.DataFrame({"open": opens, "high": highs, "low": lows, "close": closes, "volume": volume}, index=index)
+
+
+def _intraday(base: float, closes: list[float], volume_factor: float = 1.0) -> pd.DataFrame:
+    rng = np.random.default_rng(73)
+    now = pd.Timestamp.now(tz="UTC").tz_convert("US/Eastern").floor("15min")
+    index = pd.date_range(end=now, periods=len(closes), freq="15min")
+    opens = [base]
+    opens.extend([c * (1 + rng.normal(0, 0.001)) for c in closes[:-1]])
+    volume = rng.integers(20_000, 50_000, size=len(closes)).astype(float) * volume_factor
+    highs = [max(o, c) * 1.002 for o, c in zip(opens, closes)]
+    lows = [min(o, c) * 0.998 for o, c in zip(opens, closes)]
+    return pd.DataFrame({"open": opens, "high": highs, "low": lows, "close": closes, "volume": volume}, index=index)
+
+
+def _apply_vcp_shape(daily: pd.DataFrame) -> pd.DataFrame:
+    base = float(daily["close"].iloc[-61])
+    tail = daily.iloc[-60:].copy()
+    first = np.linspace(base * 1.03, base * 0.87, 20)
+    middle = np.linspace(base * 0.96, base * 0.92, 20)
+    final = np.linspace(base * 0.947, base * 0.94, 20)
+    closes = np.concatenate([first, middle, final])
+    tail["close"] = closes
+    tail["open"] = closes * (1 + np.linspace(-0.002, 0.002, 60))
+    tail["high"] = np.maximum(tail["open"], tail["close"]) * 1.006
+    tail["low"] = np.minimum(tail["open"], tail["close"]) * 0.994
+    tail["volume"] = np.concatenate([
+        np.full(20, 700_000),
+        np.full(20, 500_000),
+        np.full(20, 300_000),
+    ])
+    daily.loc[daily.index[-60:], ["open", "high", "low", "close", "volume"]] = tail[
+        ["open", "high", "low", "close", "volume"]
+    ]
+    return daily
+
+
+class DemoDataSource(DataSource):
+    def fetch(self, watchlist: list[str], market: str) -> Dict[str, MarketBarSet]:
+        currency = "USD" if market == "US" else "MYR"
+        drift = [0.008, 0.006, 0.004, 0.003, -0.002, 0.005]
+        result = {}
+        for symbol in watchlist:
+            scenario = symbol
+            if symbol == watchlist[0]:
+                daily = _bars(48.0 if currency == "USD" else 2.5, 180, drift)
+                daily = _apply_vcp_shape(daily)
+                pivot = daily["close"].tail(30).max()
+                trigger_close = pivot * 1.008
+                closes = [pivot * 0.995 + i * pivot * 0.0004 for i in range(15)]
+                closes[-1] = trigger_close
+                intraday = _intraday(pivot * 0.99, closes, 1.8)
+                rs, cap = 88.0, 5e9 if currency == "USD" else 5e9
+            elif symbol == watchlist[1]:
+                daily = _bars(62.0 if currency == "USD" else 3.2, 180, drift)
+                daily = _apply_vcp_shape(daily)
+                pivot = daily["close"].tail(25).max()
+                closes = [pivot * (0.995 - i * 0.0002) for i in range(15)]
+                closes[-1] = pivot * 1.005
+                intraday = _intraday(pivot * 0.99, closes, 0.5)
+                rs, cap = 84.0, 4e9
+            elif symbol == watchlist[2]:
+                daily = _bars(75.0 if currency == "USD" else 4.1, 180, drift)
+                daily = _apply_vcp_shape(daily)
+                pivot = daily["close"].tail(20).max()
+                closes = [pivot * (0.995 + i * 0.0018) for i in range(15)]
+                closes[-1] = pivot * 1.025
+                intraday = _intraday(pivot, closes, 1.7)
+                rs, cap = 82.0, 3.5e9
+            elif symbol == watchlist[3]:
+                daily = _bars(35.0 if currency == "USD" else 1.8, 180, drift)
+                daily = _apply_vcp_shape(daily)
+                pivot = daily["close"].tail(25).max()
+                closes = [pivot * 1.1 - i * pivot * 0.003 for i in range(15)]
+                intraday = _intraday(pivot, closes, 1.2)
+                rs, cap = 86.0, 6e9
+            elif symbol == watchlist[4]:
+                daily = _bars(44.0 if currency == "USD" else 2.2, 180, [0.002, -0.001, 0.001, -0.002])
+                daily = _apply_vcp_shape(daily)
+                closes = list(daily["close"].tail(15).values)
+                intraday = _intraday(float(daily["close"].iloc[-1]), closes, 0.8)
+                rs, cap = 72.0, 900_000_000
+            else:
+                daily = _bars(22.0 if currency == "USD" else 1.1, 180, drift)
+                daily = _apply_vcp_shape(daily)
+                closes = list(daily["close"].tail(15).values)
+                intraday = _intraday(float(daily["close"].iloc[-1]), closes, 0.7)
+                rs, cap = 79.0, 1.2e9
+            result[symbol] = MarketBarSet(
+                symbol=symbol,
+                name={
+                    "AAA": "Fictional Alpha",
+                    "BBB": "Fictional Beta",
+                    "CCC": "Fictional Cargo",
+                    "DDD": "Fictional Delta",
+                    "EEE": "Fictional Echo",
+                    "FFF": "Fictional Foxtrot",
+                    "BERI.KL": "Beri Holdings (Demo)",
+                    "MAYA.KL": "Maya Tech (Demo)",
+                    "NADI.KL": "Nadi Energy (Demo)",
+                    "PULAI.KL": "Pulai Industrial (Demo)",
+                    "SAGA.KL": "Saga Consumer (Demo)",
+                    "UTAMA.KL": "Utama Finance (Demo)",
+                }.get(symbol, f"Fictional {symbol}"),
+                market=market,
+                currency=currency,
+                daily=daily,
+                intraday=intraday,
+                timestamp=datetime.now().astimezone(),
+                source="DEMO DATA",
+                quality="demo",
+                rs_rank=rs,
+                market_cap=cap,
+            )
+        return result
+
+
+class YahooDataSource(DataSource):
+    def fetch(self, watchlist: list[str], market: str) -> Dict[str, MarketBarSet]:
+        import yfinance as yf
+
+        result = {}
+        currency = "USD" if market == "US" else "MYR"
+        timezone = "America/New_York" if market == "US" else "Asia/Kuala_Lumpur"
+        for symbol in watchlist:
+            try:
+                ticker = yf.Ticker(symbol)
+                daily = ticker.history(period="1y", interval="1d", auto_adjust=False)
+                intraday = ticker.history(period="5d", interval="15m", auto_adjust=False)
+                info = ticker.info or {}
+                if daily.empty:
+                    raise ValueError("No daily bars returned")
+                daily = daily.rename(columns=str.lower)
+                intraday = intraday.rename(columns=str.lower) if not intraday.empty else intraday
+                daily = _completed_daily_bars(
+                    daily,
+                    timezone,
+                    (16, 0) if market == "US" else (17, 0),
+                )
+                intraday = _completed_intraday_bars(intraday, timezone)
+                if daily.empty:
+                    raise ValueError("No completed daily bars returned")
+                result[symbol] = MarketBarSet(
+                    symbol=symbol,
+                    name=info.get("shortName") or info.get("longName") or symbol,
+                    market=market,
+                    currency=(info.get("currency") or currency).upper(),
+                    daily=daily,
+                    intraday=intraday,
+                    timestamp=_latest_bar_timestamp(daily, intraday, timezone=timezone),
+                    source="Yahoo-compatible live refresh",
+                    quality="live",
+                    rs_rank=None,
+                    market_cap=info.get("marketCap"),
+                )
+            except Exception as exc:
+                empty = pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
+                result[symbol] = MarketBarSet(
+                    symbol=symbol,
+                    name=symbol,
+                    market=market,
+                    currency=currency,
+                    daily=empty,
+                    intraday=empty,
+                    timestamp=None,
+                    source="Yahoo-compatible live refresh",
+                    quality=f"unavailable: {exc}",
+                )
+        returns = {}
+        for symbol, barset in result.items():
+            if not barset.daily.empty and len(barset.daily) >= 63:
+                closes = barset.daily["close"].astype(float)
+                returns[symbol] = (closes.iloc[-1] / closes.iloc[-63] - 1) * 100
+        if returns:
+            ranks = pd.Series(returns).rank(pct=True) * 100
+            for symbol, rank in ranks.items():
+                result[symbol].rs_rank = float(rank)
+        return result
