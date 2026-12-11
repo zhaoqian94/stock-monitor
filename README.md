@@ -1,6 +1,6 @@
 # US Stock Monitor
 
-A Streamlit research screener for US-listed securities. The live scan discovers symbols from Nasdaq's public stock screener, evaluates daily price history in bounded batches, and offers status, entry-mode, market-cap, and average-volume filters. Selecting a result loads its intraday chart and trigger check. The app does not place trades or connect to a brokerage.
+A Streamlit research screener for US-listed securities. The live scan discovers symbols from Nasdaq's public stock screener, evaluates daily price history in bounded batches, and offers status, entry-mode, market-cap, and average-volume filters. Results are ordered by status (Triggered, Near trigger, Watch, Not qualified, then Insufficient data) and market cap descending within each status. The table shows up to 500 matches; symbol search checks the scanned results before that display limit. Selecting a result loads its intraday chart and trigger check. The app does not place trades or connect to a brokerage.
 
 ## Run locally on Windows
 

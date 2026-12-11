@@ -12,6 +12,7 @@ from data_source import (
     rank_relative_strength,
     sort_listings_by_market_cap,
 )
+from presentation import DISPLAY_LIMIT, make_selection_key, prepare_display_rows
 from rules import scan_stock, sma
 
 
@@ -450,7 +451,7 @@ if snapshot.get("full_universe"):
     )
 
 status_options = ["All", "Triggered", "Near trigger", "Watch", "Not qualified", "Insufficient data"]
-filter_cols = st.columns(4)
+filter_cols = st.columns(5)
 with filter_cols[0]:
     status_filter = st.selectbox("Status filter", status_options)
 with filter_cols[1]:
@@ -464,6 +465,12 @@ with filter_cols[2]:
 with filter_cols[3]:
     min_avg_volume = st.number_input(
         "Minimum 50-day avg volume", min_value=0, value=0, step=100000
+    )
+with filter_cols[4]:
+    symbol_query = st.text_input(
+        "Search symbol",
+        placeholder="e.g. AAPL",
+        help="Searches all scanned results that match the other active filters, before the 500-row display limit.",
     )
 
 rows = []
@@ -486,10 +493,14 @@ for row in all_rows:
         continue
     rows.append(row)
 
+display_rows, matching_count = prepare_display_rows(
+    rows, barsets, symbol_query, DISPLAY_LIMIT
+)
+
 st.markdown("---")
 counts = {
     "Scanned": len(all_rows),
-    "Matches": len(rows),
+    "Matches": matching_count,
     "Near trigger": sum(r.status == "Near trigger" for r in all_rows),
     "Triggered": sum(r.status == "Triggered" for r in all_rows),
     "Watch": sum(r.status == "Watch" for r in all_rows),
@@ -502,7 +513,7 @@ for column, (label, value) in zip(summary, counts.items()):
     column.metric(label, value)
 
 table_rows = []
-for r in rows:
+for r in display_rows:
     barset = barsets.get(r.symbol)
     market_cap = getattr(barset, "market_cap", None) if barset else None
     daily = getattr(barset, "daily", None) if barset else None
@@ -530,9 +541,19 @@ table = pd.DataFrame(table_rows)
 if table.empty:
     st.info("No stocks match these filters.")
 else:
+    selection_key = make_selection_key(
+        status_filter,
+        entry_mode_filter,
+        min_market_cap_b,
+        min_avg_volume,
+        symbol_query,
+        display_rows,
+    )
     st.caption(
-        "Click a row to open its Watch view. Broad-universe results use daily history; "
-        "opening a stock loads intraday data for trigger confirmation."
+        f"Showing at most {DISPLAY_LIMIT:,} of {matching_count:,} matching results, ordered "
+        "by status then market cap (largest first). Symbol search checks the scanned results "
+        "before this display limit. Click a row to open its Watch view; opening a stock loads "
+        "intraday data for trigger confirmation."
     )
     selection_event = st.dataframe(
         table,
@@ -540,7 +561,7 @@ else:
         hide_index=True,
         on_select="rerun",
         selection_mode="single-row",
-        key=f"watchlist_table_US_{snapshot['strategy']}_{snapshot['source']}",
+        key=f"watchlist_table_US_{snapshot['strategy']}_{snapshot['source']}_{selection_key}",
         column_config={
             "Last price": st.column_config.NumberColumn(format="%.2f"),
             "Daily change %": st.column_config.NumberColumn(format="%.2f%%"),
@@ -554,8 +575,8 @@ else:
     selected_rows = selection_event.selection.rows if selection_event and selection_event.selection else []
     if selected_rows:
         row_idx = selected_rows[0]
-        if 0 <= row_idx < len(rows):
-            result = rows[row_idx]
+        if 0 <= row_idx < len(display_rows):
+            result = display_rows[row_idx]
             selected_symbol = result.symbol
             barset = barsets[selected_symbol]
             if snapshot.get("source") != "DEMO DATA":
