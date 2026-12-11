@@ -19,6 +19,7 @@ class MarketBarSet:
     timestamp: datetime | None
     source: str
     quality: str
+    metadata_error: str | None = None
     rs_rank: float | None = None
     market_cap: float | None = None
 
@@ -244,7 +245,6 @@ class YahooDataSource(DataSource):
                 ticker = yf.Ticker(symbol)
                 daily = ticker.history(period="1y", interval="1d", auto_adjust=False)
                 intraday = ticker.history(period="5d", interval="15m", auto_adjust=False)
-                info = ticker.info or {}
                 if daily.empty:
                     raise ValueError("No daily bars returned")
                 daily = daily.rename(columns=str.lower)
@@ -257,6 +257,12 @@ class YahooDataSource(DataSource):
                 intraday = _completed_intraday_bars(intraday, timezone)
                 if daily.empty:
                     raise ValueError("No completed daily bars returned")
+                metadata_error = None
+                try:
+                    info = ticker.info or {}
+                except Exception as exc:
+                    info = {}
+                    metadata_error = f"{type(exc).__name__}: {exc}"
                 result[symbol] = MarketBarSet(
                     symbol=symbol,
                     name=info.get("shortName") or info.get("longName") or symbol,
@@ -266,7 +272,8 @@ class YahooDataSource(DataSource):
                     intraday=intraday,
                     timestamp=_latest_bar_timestamp(daily, intraday, timezone=timezone),
                     source="Yahoo-compatible live refresh",
-                    quality="live",
+                    quality="live" if metadata_error is None else "live (metadata unavailable)",
+                    metadata_error=metadata_error,
                     rs_rank=None,
                     market_cap=info.get("marketCap"),
                 )

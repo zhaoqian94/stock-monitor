@@ -329,6 +329,13 @@ unavailable = [f"{symbol}: {barsets[symbol].quality}" for symbol in selected_wat
                if barsets[symbol].quality.startswith("unavailable:")]
 if unavailable:
     st.warning("Some tickers could not be loaded:\n\n" + "\n".join(f"- {item}" for item in unavailable))
+metadata_warnings = [f"{symbol}: {barsets[symbol].metadata_error}" for symbol in selected_watchlist
+                     if barsets[symbol].metadata_error]
+if metadata_warnings:
+    st.warning(
+        "Price bars loaded, but company metadata is unavailable; symbol and market currency are used instead:\n\n"
+        + "\n".join(f"- {item}" for item in metadata_warnings)
+    )
 
 if entry_mode != "All":
     rows = [row for row in rows if row.entry_mode == entry_mode]
