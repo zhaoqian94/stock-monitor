@@ -14,6 +14,7 @@ from data_source import (
     DemoDataSource,
     NasdaqUniverseSource,
     YahooDataSource,
+    fetch_daily_batches,
     parse_watchlist,
     preserve_universe_metrics,
     rank_relative_strength,
@@ -140,6 +141,89 @@ class WatchlistTests(unittest.TestCase):
 
 
 class BroadUniverseTests(unittest.TestCase):
+    def test_daily_batch_failure_marks_only_failed_batch_unavailable_and_continues(self):
+        listings = [
+            {"symbol": "A", "name": "Alpha", "market_cap": 10},
+            {"symbol": "B", "name": "Beta", "market_cap": 20},
+            {"symbol": "CCC", "name": "Gamma", "market_cap": 30},
+        ]
+        progress = []
+
+        def fetch_batch(batch):
+            if batch[0]["symbol"] == "A":
+                raise TimeoutError("source timed out")
+            return DemoDataSource().fetch(["CCC"], "US")
+
+        barsets, errors = fetch_daily_batches(
+            listings, fetch_batch, 2, lambda *args: progress.append(args)
+        )
+
+        self.assertEqual(set(barsets), {"A", "B", "CCC"})
+        self.assertTrue(barsets["A"].quality.startswith("unavailable:"))
+        self.assertTrue(barsets["B"].quality.startswith("unavailable:"))
+        self.assertFalse(barsets["CCC"].daily.empty)
+        self.assertEqual(errors, ["Batch 1/2 failed: TimeoutError: source timed out"])
+        self.assertEqual(progress, [(1, 2, 2, 2), (2, 2, 3, 2)])
+
+    def test_daily_batch_missing_symbol_is_marked_unavailable(self):
+        listings = [
+            {"symbol": "A", "name": "Alpha", "market_cap": None},
+            {"symbol": "B", "name": "Beta", "market_cap": None},
+        ]
+        barsets, errors = fetch_daily_batches(
+            listings,
+            lambda batch: {"A": DemoDataSource().fetch(["AAA"], "US")["AAA"]},
+            2,
+        )
+
+        self.assertFalse(barsets["A"].daily.empty)
+        self.assertEqual(barsets["B"].quality, "unavailable: batch returned no data")
+        self.assertIsNone(barsets["B"].market_cap)
+        self.assertEqual(errors, [])
+
+    def test_batch_with_no_usable_history_is_reported(self):
+        listings = [
+            {"symbol": "AAPL", "name": "Apple", "market_cap": None},
+            {"symbol": "MSFT", "name": "Microsoft", "market_cap": None},
+        ]
+
+        def failed_download(**kwargs):
+            raise TimeoutError("source timed out")
+
+        with patch.dict(
+            sys.modules,
+            {"yfinance": SimpleNamespace(download=failed_download)},
+        ):
+            barsets, errors = fetch_daily_batches(
+                listings,
+                YahooDataSource().fetch_daily_batch,
+                2,
+            )
+
+        self.assertTrue(all(barset.quality.startswith("unavailable:") for barset in barsets.values()))
+        self.assertEqual(len(errors), 1)
+        self.assertIn("returned no usable daily history", errors[0])
+        self.assertIn("TimeoutError: source timed out", errors[0])
+
+    def test_empty_batch_is_unavailable_and_still_advances_progress(self):
+        listings = [
+            {"symbol": "AAPL", "name": "Apple", "market_cap": None},
+            {"symbol": "MSFT", "name": "Microsoft", "market_cap": None},
+        ]
+        progress = []
+
+        barsets, errors = fetch_daily_batches(
+            listings,
+            lambda batch: {},
+            2,
+            lambda *args: progress.append(args),
+        )
+
+        self.assertEqual(len(barsets), 2)
+        self.assertTrue(all(barset.quality.startswith("unavailable:") for barset in barsets.values()))
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(progress, [(1, 1, 2, 2)])
+
     def test_nasdaq_universe_paginates_and_parses_caps(self):
         pages = [
             {

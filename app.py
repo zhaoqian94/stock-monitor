@@ -7,6 +7,7 @@ from data_source import (
     DemoDataSource,
     NasdaqUniverseSource,
     YahooDataSource,
+    fetch_daily_batches,
     parse_watchlist,
     preserve_universe_metrics,
     rank_relative_strength,
@@ -341,18 +342,35 @@ if run_scan:
             st.stop()
 
         barsets = {}
-        batch_count = (len(listings) + UNIVERSE_BATCH_SIZE - 1) // UNIVERSE_BATCH_SIZE
         progress = st.progress(0.0, text=f"Downloading daily history for {len(listings):,} symbols...")
-        for batch_index, start in enumerate(range(0, len(listings), UNIVERSE_BATCH_SIZE), start=1):
-            batch = listings[start:start + UNIVERSE_BATCH_SIZE]
+
+        def update_scan_progress(
+            batch_index: int,
+            batch_count: int,
+            processed_count: int,
+            unavailable_count: int,
+        ) -> None:
+            progress.progress(
+                batch_index / batch_count,
+                text=(
+                    f"Daily history batch {batch_index:,}/{batch_count:,} · "
+                    f"{processed_count:,}/{len(listings):,} symbols · "
+                    f"{unavailable_count:,} unavailable"
+                ),
+            )
+
+        def fetch_batch(batch: list[dict]):
             cache_records = tuple(
                 (row["symbol"], row["name"], row.get("market_cap")) for row in batch
             )
-            barsets.update(fetch_us_daily_batch(cache_records, refresh_token))
-            progress.progress(
-                batch_index / batch_count,
-                text=f"Daily history batch {batch_index:,}/{batch_count:,} · {len(barsets):,} symbols",
-            )
+            return fetch_us_daily_batch(cache_records, refresh_token)
+
+        barsets, batch_errors = fetch_daily_batches(
+            listings,
+            fetch_batch,
+            UNIVERSE_BATCH_SIZE,
+            update_scan_progress,
+        )
         progress.empty()
         rank_relative_strength(barsets)
         scan_symbols = [row["symbol"] for row in listings]
@@ -363,6 +381,7 @@ if run_scan:
         barsets = fetch_barsets(
             data_source_name, tuple(scan_symbols), refresh_token
         )
+        batch_errors = []
         rank_relative_strength(barsets) if data_source_name != "DEMO DATA" else None
         is_full_universe = False
         total_listings = len(scan_symbols)
@@ -386,6 +405,7 @@ if run_scan:
         ),
         "last_scan": pd.Timestamp.now().to_pydatetime(),
         "refresh_token": refresh_token,
+        "batch_errors": batch_errors,
     }
     if not is_full_universe:
         for result in results:
@@ -440,10 +460,24 @@ unavailable = [
 if unavailable:
     shown = ", ".join(unavailable[:12])
     suffix = f" and {len(unavailable) - 12:,} more" if len(unavailable) > 12 else ""
+    batch_errors = snapshot.get("batch_errors", [])
+    partial_scan = (
+        f" {len(batch_errors):,} price-history batch(es) failed or returned no usable data; "
+        "scan completed with partial data."
+        if batch_errors
+        else ""
+    )
     st.warning(
         f"Daily history was unavailable for {len(unavailable):,} of {len(scan_symbols):,} "
         f"symbols: {shown}{suffix}. Failed symbols remain in the scan as insufficient data."
+        f"{partial_scan}"
     )
+    if batch_errors:
+        with st.expander("Price-history batch failure details"):
+            for error in batch_errors[:10]:
+                st.write(error)
+            if len(batch_errors) > 10:
+                st.caption(f"{len(batch_errors) - 10:,} additional batch failures omitted.")
 if snapshot.get("full_universe"):
     st.caption(
         f"Scan coverage: {snapshot.get('universe', len(scan_symbols))} · "

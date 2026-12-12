@@ -4,7 +4,7 @@ from datetime import datetime
 import json
 import re
 import time
-from typing import Dict
+from typing import Callable, Dict, Mapping
 from urllib.request import Request, urlopen
 
 import numpy as np
@@ -484,3 +484,79 @@ class YahooDataSource(DataSource):
                 )
         rank_relative_strength(result)
         return result
+
+
+def _unavailable_daily_barset(row: dict, reason: str) -> MarketBarSet:
+    symbol = str(row["symbol"])
+    empty = YahooDataSource._empty_daily()
+    return MarketBarSet(
+        symbol=symbol,
+        name=str(row.get("name") or symbol),
+        market="US",
+        currency="USD",
+        daily=empty,
+        intraday=empty.copy(),
+        timestamp=None,
+        source="Yahoo-compatible daily batch",
+        quality=f"unavailable: {reason}",
+        market_cap=row.get("market_cap"),
+    )
+
+
+def fetch_daily_batches(
+    listings: list[dict],
+    fetch_batch: Callable[[list[dict]], Mapping[str, MarketBarSet]],
+    batch_size: int,
+    progress_callback: Callable[[int, int, int, int], None] | None = None,
+) -> tuple[Dict[str, MarketBarSet], list[str]]:
+    """Fetch listing history in bounded batches, retaining unavailable symbols on failure."""
+    if batch_size < 1:
+        raise ValueError("Batch size must be at least one.")
+
+    barsets: Dict[str, MarketBarSet] = {}
+    errors = []
+    batch_count = (len(listings) + batch_size - 1) // batch_size
+    for batch_index, start in enumerate(range(0, len(listings), batch_size), start=1):
+        batch = listings[start:start + batch_size]
+        try:
+            batch_barsets = fetch_batch(batch)
+            if not isinstance(batch_barsets, Mapping):
+                raise TypeError("batch fetch did not return a symbol mapping")
+            for row in batch:
+                symbol = str(row["symbol"])
+                barset = batch_barsets.get(symbol)
+                barsets[symbol] = (
+                    barset
+                    if barset is not None
+                    else _unavailable_daily_barset(row, "batch returned no data")
+                )
+            batch_values = [barsets[str(row["symbol"])] for row in batch]
+            if all(
+                str(barset.quality).startswith("unavailable:")
+                for barset in batch_values
+            ):
+                reason = str(batch_values[0].quality)
+                errors.append(
+                    f"Batch {batch_index}/{batch_count} returned no usable daily history: "
+                    f"{reason[:240]}"
+                )
+        except Exception as exc:
+            message = " ".join(str(exc).split())[:240]
+            detail = f"{type(exc).__name__}: {message}" if message else type(exc).__name__
+            errors.append(f"Batch {batch_index}/{batch_count} failed: {detail}")
+            for row in batch:
+                symbol = str(row["symbol"])
+                barsets[symbol] = _unavailable_daily_barset(
+                    row, f"batch fetch failed: {detail}"
+                )
+        finally:
+            if progress_callback is not None:
+                unavailable_count = sum(
+                    str(barset.quality).startswith("unavailable:")
+                    for barset in barsets.values()
+                )
+                progress_callback(
+                    batch_index, batch_count, len(barsets), unavailable_count
+                )
+
+    return barsets, errors
